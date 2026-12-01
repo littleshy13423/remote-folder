@@ -5,6 +5,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 from pathlib import Path
@@ -24,6 +25,9 @@ def open_bash(session_id: str, session: dict, path: str) -> dict:
             json.dumps({"argv": argv, "path": remote, "askpass": password is not None}, ensure_ascii=False),
             encoding="utf-8",
         )
+        return {"ok": True, "path": remote, "message": _message(session, password is not None)}
+    if sys.platform == "darwin":
+        _open_mac_terminal(argv, password)
         return {"ok": True, "path": remote, "message": _message(session, password is not None)}
     env = None
     askpass_dir = None
@@ -69,7 +73,7 @@ def command_args(session: dict, path: str, auto_password: bool = False) -> list[
         "-o",
         _option("UserKnownHostsFile", str(get_home() / "known_hosts")),
         "-o",
-        "GlobalKnownHostsFile=NUL",
+        f"GlobalKnownHostsFile={'NUL' if os.name == 'nt' else '/dev/null'}",
     ]
     if auth == "password":
         argv.extend(["-o", "PubkeyAuthentication=no", "-o", "PreferredAuthentications=password,keyboard-interactive"])
@@ -108,6 +112,89 @@ def _terminal_password(session_id: str, session: dict) -> str | None:
     if not secret or any(character in secret for character in "\r\n\0"):
         return None
     return secret
+
+
+_MAC_EXPECT = """set timeout 45
+spawn -noecho {*}$argv
+expect {
+    -re {(?i)are you sure you want to continue connecting} {
+        send -- "yes\\r"
+        exp_continue
+    }
+    -re {(?i)(password|passphrase|密码)[^:\\r\\n]*[:：]} {
+        send -- $env(RF_SSH_PASSWORD)
+        send -- "\\r"
+    }
+    timeout {}
+    eof {
+        catch wait result
+        exit [lindex $result 3]
+    }
+}
+set timeout -1
+interact
+"""
+
+_MAC_LAUNCH = """#!/bin/sh
+set -eu
+dir=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
+RF_SSH_PASSWORD=$(cat "$dir/secret")
+export RF_SSH_PASSWORD
+rm -f "$dir/secret"
+unset SSH_ASKPASS
+unset SSH_ASKPASS_REQUIRE
+expect_bin=$(command -v expect)
+status=0
+"$expect_bin" -f "$dir/login.exp" -- "$@" || status=$?
+rm -rf "$dir"
+exit "$status"
+"""
+
+
+def prepare_mac_launch(argv: list[str], password: str | None) -> tuple[str, Path | None]:
+    if password is None:
+        return _command_line(argv), None
+    if not shutil.which("expect"):
+        raise OSError("无法自动输入密码，因为系统里没有 expect。")
+    directory = Path(tempfile.mkdtemp(prefix="rf-askpass-"))
+    os.chmod(directory, 0o700)
+    secret = directory / "secret"
+    secret.write_bytes(password.encode("utf-8"))
+    os.chmod(secret, 0o600)
+    script = directory / "login.exp"
+    script.write_text(_MAC_EXPECT, encoding="utf-8")
+    os.chmod(script, 0o700)
+    launcher = directory / "launch.sh"
+    launcher.write_text(_MAC_LAUNCH, encoding="utf-8")
+    os.chmod(launcher, 0o700)
+    return f"exec {_command_line([str(launcher), *argv])}", directory
+
+
+def _open_mac_terminal(argv: list[str], password: str | None) -> None:
+    command, directory = prepare_mac_launch(argv, password)
+    script = """
+on run argv
+    tell application "Terminal"
+        activate
+        do script (item 1 of argv)
+    end tell
+end run
+"""
+    result = subprocess.run(
+        ["osascript", "-e", script, command],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        if directory is not None:
+            shutil.rmtree(directory, ignore_errors=True)
+        detail = (result.stderr or result.stdout or "").strip()
+        raise OSError(detail or "无法打开终端")
+
+
+def _command_line(argv: list[str]) -> str:
+    return " ".join(shell_quote(part) for part in argv)
 
 
 def _write_askpass() -> tuple[Path, Path]:

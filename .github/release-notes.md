@@ -7,7 +7,7 @@ chmod +x remote-folder-linux-x64
 
 窗口底部可以打开「监控」，查看当前 Linux 主机的 CPU 和内存占用。取消勾选即停止读取，这个选择会被记住。
 
-删除没有权限的文件时，可以选择 sudo 或 su root 完成本次删除。打开 bash 时，如果登录密码已经保存，终端里不会再问一次。
+删除没有权限的文件时，可以选择 sudo 或 su root 完成本次删除。打开 bash 时，如果登录密码已经保存，终端里不会再问一次。Mac 会打开系统自带的「终端」。
 
 - Windows 版适用于 Windows 10/11 64 位（x64），使用系统 WebView2。缺少时可安装[微软 WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/#download)。
 - Mac 版适用于 macOS 14 及以上的 Apple 芯片（arm64），使用系统 WebKit。Intel 芯片的 Mac 不能使用这个文件，也不能使用 Linux 版。
