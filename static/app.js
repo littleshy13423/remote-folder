@@ -1493,24 +1493,39 @@ function sessionMenu(session) {
 }
 
 function entryMenu(entry) {
-  const items = [
-    {
+  const selected = selectedEntries();
+  const multi = selected.length > 1;
+  const items = [];
+  if (!multi) {
+    items.push({
       label: "打开",
       run: () => activateEntry(entry),
-    },
-  ];
-  if (!entry.isDir) {
-    items.push({ label: "打开方式…", run: () => openWithSystem(entry, true).catch(showError) });
+    });
+    if (!entry.isDir) {
+      items.push({ label: "打开方式…", run: () => openWithSystem(entry, true).catch(showError) });
+    }
   }
   items.push(
     ...createMenuItems(),
-    { label: "打开 bash", run: () => openBash(entry.isDir ? entry.path : state.path).catch(showError) },
+    { label: "打开 bash", run: () => openBash(!multi && entry.isDir ? entry.path : state.path).catch(showError) },
     { separator: true },
-    { label: "下载", run: () => { state.selected = new Set([entry.path]); downloadSelected().catch(showError); } },
-    { label: "复制路径", run: () => navigator.clipboard.writeText(entry.path).then(() => toast("已复制路径")).catch(showError) },
-    { label: "重命名", run: () => renameEntry(entry).catch(showError) },
-    { label: "删除", danger: true, run: () => { state.selected = new Set([entry.path]); removeSelected().catch(showError); } },
+    { label: multi ? `下载 (${selected.length} 项)` : "下载", run: () => downloadSelected().catch(showError) },
+    {
+      label: multi ? `复制路径 (${selected.length} 项)` : "复制路径",
+      run: () => {
+        const text = multi ? selected.map((item) => item.path).join("\n") : entry.path;
+        navigator.clipboard.writeText(text).then(() => toast(multi ? `已复制 ${selected.length} 个路径` : "已复制路径")).catch(showError);
+      },
+    },
   );
+  if (!multi) {
+    items.push({ label: "重命名", run: () => renameEntry(entry).catch(showError) });
+  }
+  items.push({
+    label: multi ? `删除 (${selected.length} 项)` : "删除",
+    danger: true,
+    run: () => removeSelected().catch(showError),
+  });
   return items;
 }
 
@@ -2046,7 +2061,8 @@ function bind() {
     if (event.key === "F5") {
       event.preventDefault();
       browse(state.path).catch(showError);
-    } else if (event.key === "Delete") {
+    } else if (event.key === "Delete" || (event.metaKey && event.key === "Backspace")) {
+      event.preventDefault();
       removeSelected().catch(showError);
     } else if (event.key === "Backspace") {
       if (state.path && state.path !== "/") browse(state.parent || "/").catch(showError);

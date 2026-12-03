@@ -103,6 +103,80 @@ def test_elevation_ui():
         browser.close()
 
 
+def test_multi_select_context_delete():
+    static = Path(__file__).resolve().parents[1] / "static"
+    session = {"id": "demo", "name": "Test server", "host": "test.local", "username": "user",
+               "port": 22, "connected": True, "sudo": False, "elevationMethod": None}
+    entries = [
+        {"name": "alpha.txt", "path": "/home/user/alpha.txt", "isDir": False, "size": 10},
+        {"name": "beta.txt", "path": "/home/user/beta.txt", "isDir": False, "size": 20},
+        {"name": "gamma.txt", "path": "/home/user/gamma.txt", "isDir": False, "size": 30},
+        {"name": "delta.txt", "path": "/home/user/delta.txt", "isDir": False, "size": 40},
+    ]
+    deleted_batches = []
+
+    def respond(route):
+        url = urlsplit(route.request.url)
+        if url.path == "/":
+            route.fulfill(path=static / "index.html", content_type="text/html")
+        elif url.path.startswith("/static/"):
+            route.fulfill(path=static / Path(url.path).name)
+        elif url.path == "/api/sessions":
+            route.fulfill(json=[session])
+        elif url.path.endswith("/list"):
+            route.fulfill(json={"path": "/home/user", "parent": "/home", "entries": list(entries)})
+        elif url.path.endswith("/delete"):
+            payload = route.request.post_data_json
+            paths = list(payload.get("paths") or [])
+            deleted_batches.append(paths)
+            entries[:] = [entry for entry in entries if entry["path"] not in paths]
+            route.fulfill(json={"ok": True})
+        elif url.path.endswith("/notices"):
+            route.fulfill(json={"notices": []})
+        elif url.path.endswith("/stats"):
+            route.fulfill(json={"supported": False})
+        else:
+            route.fulfill(json={})
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(channel="chrome", headless=True)
+        page = browser.new_page()
+        page.route("http://remote-folder.test/**", respond)
+        page.goto("http://remote-folder.test/")
+        page.get_by_text("Test server", exact=True).click()
+        expect(page.locator("#rows tr[data-index]")).to_have_count(4)
+
+        # Select alpha, beta, gamma and right-click the first selected row.
+        page.get_by_text("alpha.txt", exact=True).click()
+        page.get_by_text("gamma.txt", exact=True).click(modifiers=["Shift"])
+        expect(page.locator("#rows tr.selected")).to_have_count(3)
+        page.get_by_text("alpha.txt", exact=True).click(button="right")
+
+        menu = page.locator("#menu")
+        expect(menu).to_be_visible()
+        expect(menu.get_by_role("button", name="删除 (3 项)", exact=True)).to_be_visible()
+        expect(menu.get_by_role("button", name="下载 (3 项)", exact=True)).to_be_visible()
+        expect(menu.get_by_role("button", name="重命名", exact=True)).to_have_count(0)
+
+        menu.get_by_role("button", name="删除 (3 项)", exact=True).click()
+        expect(page.locator("#modal-message")).to_contain_text("这 3 项")
+        page.locator("#modal-ok").click()
+
+        expect(page.locator("#rows tr[data-index]")).to_have_count(1)
+        assert deleted_batches == [["/home/user/alpha.txt", "/home/user/beta.txt", "/home/user/gamma.txt"]]
+
+        # Right-clicking the remaining single row shows single-item menu and deletes it.
+        page.get_by_text("delta.txt", exact=True).click(button="right")
+        expect(menu.get_by_role("button", name="删除", exact=True)).to_be_visible()
+        expect(menu.get_by_role("button", name="重命名", exact=True)).to_be_visible()
+        menu.get_by_role("button", name="删除", exact=True).click()
+        expect(page.locator("#modal-message")).to_contain_text("「delta.txt」")
+        page.locator("#modal-ok").click()
+        assert deleted_batches[-1] == ["/home/user/delta.txt"]
+        browser.close()
+
+
 if __name__ == "__main__":
     test_elevation_ui()
-    print("PASS: sudo and su elevation choices, retry, status and original access.")
+    test_multi_select_context_delete()
+    print("PASS: sudo/su elevation and multi-select context-menu delete.")
