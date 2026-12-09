@@ -637,12 +637,21 @@ def _copy_into_zip(archive, arc: str, source, progress, state: dict) -> None:
     state["files"] += 1
 
 
-def _materialize_tar(sftp, paths, progress, client, as_root: bool, sudo_password: str | None):
+def _materialize_tar(
+    sftp,
+    paths,
+    progress,
+    client,
+    as_root: bool,
+    sudo_password: str | None,
+    target_dir: str | None = None,
+):
     pairs = _tar_pairs(paths)
     command = download_tar_command(pairs, as_root, sudo_password)
     if len(command) > 256 * 1024:
         raise _TarUnavailable()
-    temporary = tempfile.NamedTemporaryFile(delete=False, prefix="rf-", suffix=".zip")
+    prefix = ".rf-download-" if target_dir else "rf-"
+    temporary = tempfile.NamedTemporaryFile(delete=False, dir=target_dir, prefix=prefix, suffix=".zip")
     temporary.close()
     stdin, stdout, stderr, channel = _open_tar_channel(client, command)
     sinks, threads = _drain_remote(stderr)
@@ -696,13 +705,29 @@ def _materialize_tar(sftp, paths, progress, client, as_root: bool, sudo_password
     return temporary.name, _download_filename(paths), "application/zip"
 
 
-def materialize(sftp, paths: list[str], progress=None, client=None, as_root: bool = False, sudo_password: str | None = None) -> tuple[str, str, str]:
+def materialize(
+    sftp,
+    paths: list[str],
+    progress=None,
+    client=None,
+    as_root: bool = False,
+    sudo_password: str | None = None,
+    target_dir: str | None = None,
+) -> tuple[str, str, str]:
     if not paths:
         raise ValueError("请选择要下载的文件")
     normalized = [sftp.normalize(path) for path in paths]
     if client is not None and _should_tar_download(sftp, normalized):
         try:
-            return _materialize_tar(sftp, normalized, progress, client, as_root, sudo_password)
+            return _materialize_tar(
+                sftp,
+                normalized,
+                progress,
+                client,
+                as_root,
+                sudo_password,
+                target_dir=target_dir,
+            )
         except _TarUnavailable:
             pass
     seen = {"count": 0}
@@ -721,8 +746,9 @@ def materialize(sftp, paths: list[str], progress=None, client=None, as_root: boo
         if progress:
             progress(done + extra, total, name, f"正在下载 {name}" if name else "正在下载…")
 
+    prefix = ".rf-download-" if target_dir else "rf-"
     if len(normalized) == 1 and not _is_real_dir(sftp, normalized[0]):
-        temporary = tempfile.NamedTemporaryFile(delete=False, prefix="rf-")
+        temporary = tempfile.NamedTemporaryFile(delete=False, dir=target_dir, prefix=prefix, suffix=".part" if target_dir else "")
         temporary.close()
         name = posixpath.basename(normalized[0]) or "download"
         try:
@@ -738,7 +764,7 @@ def materialize(sftp, paths: list[str], progress=None, client=None, as_root: boo
             raise
         return temporary.name, name, "application/octet-stream"
 
-    temporary = tempfile.NamedTemporaryFile(delete=False, prefix="rf-", suffix=".zip")
+    temporary = tempfile.NamedTemporaryFile(delete=False, dir=target_dir, prefix=prefix, suffix=".zip")
     temporary.close()
     try:
         with zipfile.ZipFile(temporary.name, "w", compression=zipfile.ZIP_DEFLATED) as archive:

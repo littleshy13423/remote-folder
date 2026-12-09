@@ -605,6 +605,17 @@ def main() -> None:
                     json={"paths": ["/docs/hello.txt"], "saveToken": "missing-token"},
                 )
                 expect(rejected.status_code == 400, rejected.text)
+                save_dir = home / "saved-downloads"
+                save_target = save_dir / "hello-saved.txt"
+                token = download_history.issue(str(save_target))
+                direct_save = request(
+                    "POST",
+                    f"/api/sessions/{session_id}/download",
+                    json={"paths": ["/docs/hello.txt"], "saveToken": token},
+                )
+                expect(direct_save.status_code == 200, direct_save.text)
+                expect(save_target.read_bytes() == b"hello remote", "direct save bytes mismatch")
+                expect([p.name for p in save_dir.iterdir()] == ["hello-saved.txt"], "no temp part files left behind")
                 wide = b"w" * (3 * 1024 * 1024)
                 (root / "docs" / "wide.bin").write_bytes(wide)
                 wide_download = request(

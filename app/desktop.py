@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import threading
+from pathlib import Path
 
 from app import downloads
 
@@ -12,6 +13,7 @@ from app import downloads
 class DesktopBridge:
     def __init__(self) -> None:
         self._window = None
+        self._save_dialog_lock = threading.Lock()
 
     def double_click_time_ms(self) -> int:
         if sys.platform == "darwin":
@@ -48,8 +50,16 @@ class DesktopBridge:
         return {"ok": True}
 
     def choose_save_path(self, filename: str = "") -> dict:
-        if os.name != "nt":
-            return self._choose_save_path_linux(filename)
+        if not self._save_dialog_lock.acquire(blocking=False):
+            return {"ok": False, "cancelled": True}
+        try:
+            if os.name != "nt":
+                return self._choose_save_path_posix(filename)
+            return self._choose_save_path_windows(filename)
+        finally:
+            self._save_dialog_lock.release()
+
+    def _choose_save_path_windows(self, filename: str) -> dict:
         window = self._window
         form = getattr(window, "native", None) if window is not None else None
         if window is None or form is None:
@@ -62,7 +72,7 @@ class DesktopBridge:
             try:
                 holder["result"] = window.create_file_dialog(
                     FileDialog.SAVE,
-                    directory=downloads.downloads_dir(),
+                    directory=_initial_save_dir(),
                     save_filename=filename or "download",
                 )
             except Exception as exc:
@@ -79,29 +89,32 @@ class DesktopBridge:
             return {"ok": False, "error": str(exc) or "无法选择保存位置"}
         return _save_choice(holder.get("result"), holder.get("error"))
 
-    def _choose_save_path_linux(self, filename: str) -> dict:
+    def _choose_save_path_posix(self, filename: str) -> dict:
         window = self._window
         if window is None:
             return {"ok": False, "error": "窗口还没准备好"}
         from webview import FileDialog
 
-        holder: dict[str, object] = {}
-
-        def ask() -> None:
-            try:
-                holder["result"] = window.create_file_dialog(
-                    FileDialog.SAVE,
-                    directory=downloads.downloads_dir(),
-                    save_filename=filename or "download",
-                )
-            except Exception as exc:
-                holder["error"] = str(exc) or "无法选择保存位置"
-
+        # pywebview's Cocoa (macOS) and GTK (Linux) backends already dispatch
+        # create_file_dialog onto the GUI main loop and block the calling thread
+        # on an internal semaphore. Marshalling this call onto the main thread
+        # here causes a permanent main-thread deadlock.
         try:
-            _run_on_gui(ask)
+            result = window.create_file_dialog(
+                FileDialog.SAVE,
+                directory=_initial_save_dir(),
+                save_filename=filename or "download",
+            )
         except Exception as exc:
             return {"ok": False, "error": str(exc) or "无法选择保存位置"}
-        return _save_choice(holder.get("result"), holder.get("error"))
+        return _save_choice(result, None)
+
+
+def _initial_save_dir() -> str:
+    candidate = downloads.downloads_dir()
+    if candidate and os.path.isdir(candidate):
+        return candidate
+    return str(Path.home())
 
 
 def _save_choice(result: object, error: object) -> dict:
@@ -113,81 +126,6 @@ def _save_choice(result: object, error: object) -> dict:
     if not path:
         return {"ok": False, "cancelled": True}
     return {"ok": True, "token": downloads.issue(path), "path": path}
-
-
-def _run_on_gui(fn):
-    if threading.current_thread() is threading.main_thread():
-        return fn()
-    if sys.platform == "darwin":
-        return _run_on_cocoa_main(fn)
-    try:
-        from gi.repository import GLib
-    except Exception:
-        return fn()
-    box: dict[str, object] = {}
-    done = threading.Event()
-
-    def run() -> bool:
-        try:
-            box["value"] = fn()
-        except Exception as exc:
-            box["error"] = exc
-        finally:
-            done.set()
-        return False
-
-    GLib.idle_add(run)
-    if not done.wait(180):
-        raise TimeoutError("窗口没有响应")
-    if "error" in box:
-        raise box["error"]
-    return box.get("value")
-
-
-_cocoa_caller = None
-
-
-def _run_on_cocoa_main(fn):
-    try:
-        from Foundation import NSObject
-        import objc
-    except Exception:
-        return fn()
-    global _cocoa_caller
-    if _cocoa_caller is None:
-
-        class Caller(NSObject):
-            def initWithCallback_(self, callback):
-                self = objc.super(Caller, self).init()
-                if self is None:
-                    return None
-                self.callback = callback
-                return self
-
-            def call_(self, _sender) -> None:
-                callback = self.callback
-                self.callback = None
-                callback()
-
-        _cocoa_caller = Caller
-    box: dict[str, object] = {}
-    done = threading.Event()
-
-    def run() -> None:
-        try:
-            box["value"] = fn()
-        except Exception as exc:
-            box["error"] = exc
-        finally:
-            done.set()
-
-    caller = _cocoa_caller.alloc().initWithCallback_(run)
-    caller.performSelectorOnMainThread_withObject_waitUntilDone_("call:", None, False)
-    if not done.wait(180):
-        raise TimeoutError("窗口没有响应")
-    if "error" in box:
-        raise box["error"]
-    return box.get("value")
 
 
 def _mac_double_click_time() -> int:

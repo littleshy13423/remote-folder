@@ -172,6 +172,24 @@ def _finish_download(path: str, session_id: str) -> None:
     _unlink(path)
 
 
+def _place_download(source: str, dest: str, progress) -> int:
+    folder = os.path.dirname(dest)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    try:
+        os.replace(source, dest)
+        return os.path.getsize(dest)
+    except OSError:
+        pass
+    try:
+        size = _copy_download(source, dest, progress)
+    except OSError:
+        _unlink(dest)
+        raise
+    _unlink(source)
+    return size
+
+
 def _copy_download(source: str, dest: str, progress) -> int:
     total = os.path.getsize(source)
     done = 0
@@ -556,6 +574,14 @@ def download(session_id: str, body: PathsBody):
         destination = downloads.take(body.saveToken) if body.saveToken else ""
     except ValueError as exc:
         raise APIError(400, str(exc))
+    target_dir = None
+    if destination:
+        target_dir = os.path.dirname(os.path.abspath(destination)) or None
+        if target_dir:
+            try:
+                os.makedirs(target_dir, exist_ok=True)
+            except OSError as exc:
+                raise APIError(400, f"保存到本机失败：{exc}")
     try:
         transfer.note_activity(session_id, 0, 0, "", "正在建立传输连接…")
         with pool.transfer(session) as link:
@@ -566,6 +592,7 @@ def download(session_id: str, body: PathsBody):
                 client=link.client,
                 as_root=link.sudo,
                 sudo_password=link.sudo_password,
+                target_dir=target_dir,
             )
     except NotConnected:
         transfer.clear_activity(session_id)
@@ -589,13 +616,11 @@ def download(session_id: str, body: PathsBody):
             def on_copy(done: int, total: int) -> None:
                 transfer.note_activity(session_id, done, total, filename, "正在保存到本机…")
 
-            size = _copy_download(local_path, destination, on_copy)
+            size = _place_download(local_path, destination, on_copy)
         except OSError as exc:
             _unlink(local_path)
-            _unlink(destination)
             transfer.clear_activity(session_id)
             raise APIError(400, f"保存到本机失败：{exc}")
-        _unlink(local_path)
         transfer.clear_activity(session_id)
         saved_name = os.path.basename(destination) or filename
         downloads.remember(saved_name, destination, size)

@@ -89,6 +89,8 @@ FastAPI 本地服务 (app/main.py)
 ## 4. 开发与修改注意点
 
 - **多选操作一致性**：右键打开菜单时，如果目标行已在 `state.selected` 中应保留多选集合，`entryMenu()` 中的批量动作（删除、下载、复制路径）需直接读取当前选中项，不要覆盖 `state.selected`。
+- **原生保存对话框线程模型**：`pywebview` 在 macOS（Cocoa）和 Linux（GTK）下的 `window.create_file_dialog()` 内部已自带主线程派发与信号量等待，必须在后台工作线程直接调用，**切勿**再用 `performSelectorOnMainThread` 或 `GLib.idle_add` 转发到 GUI 主线程（否则必然触发主线程自死锁）；同时通过锁与前端状态防止重复弹出。
+- **下载直写目标目录**：带 `saveToken` 下载时，临时文件直接写入目标目录（`.rf-download-*`）并在完成后用 `os.replace()` 原子落盘，避免大文件占满系统 `/tmp` 和二次拷贝。
 - **SSH 连接参数**：`app/pool.py` 使用 Paramiko 直连，不解析 `~/.ssh/config`；私钥路径需要真实文件路径。
 - **打包体积原则**：不要引入重型前端构建链或内置浏览器运行时，保持各平台复用系统原生 WebView。
 - **跨平台测试**：修改 `static/app.js` 交互后建议补充 `tests/test_elevation_ui.py` 或 `tests/test_browser_drop.py` 用例；修改后端逻辑后运行 `tests/test_api.py` 及对应 `unittest` 用例。

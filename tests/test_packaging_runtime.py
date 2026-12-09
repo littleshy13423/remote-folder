@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -80,6 +81,69 @@ class WindowsRuntimeTests(unittest.TestCase):
             chosen = bridge.choose_save_path('notes.zip')
         self.assertEqual(chosen, {'ok': True, 'token': 'tok', 'path': '/tmp/notes.zip'})
         self.assertEqual(window.create_file_dialog.call_args.kwargs['save_filename'], 'notes.zip')
+
+    def test_posix_save_dialog_runs_directly_on_worker_thread(self):
+        from app.desktop import DesktopBridge
+
+        for platform_name in ('darwin', 'linux'):
+            with self.subTest(platform=platform_name):
+                bridge = DesktopBridge()
+                seen_threads = []
+
+                def fake_dialog(*_args, **_kwargs):
+                    seen_threads.append(threading.current_thread())
+                    return ('/tmp/report.zip',)
+
+                window = SimpleNamespace(create_file_dialog=fake_dialog)
+                bridge._window = window
+                webview = SimpleNamespace(FileDialog=SimpleNamespace(SAVE='save'))
+                result_box = {}
+
+                def worker():
+                    with patch.object(sys, 'platform', platform_name), patch.object(os, 'name', 'posix'), patch.dict(sys.modules, {'webview': webview}), patch('app.desktop.downloads.issue', return_value='tok'), patch('app.desktop.downloads.downloads_dir', return_value='/tmp'):
+                        result_box['chosen'] = bridge.choose_save_path('report.zip')
+
+                thread = threading.Thread(target=worker)
+                thread.start()
+                thread.join(timeout=5)
+                self.assertFalse(thread.is_alive())
+                self.assertEqual(result_box['chosen'], {'ok': True, 'token': 'tok', 'path': '/tmp/report.zip'})
+                self.assertEqual(seen_threads, [thread])
+                self.assertIsNot(seen_threads[0], threading.main_thread())
+
+    def test_save_dialog_rejects_overlapping_calls(self):
+        from app.desktop import DesktopBridge
+
+        bridge = DesktopBridge()
+        entered = threading.Event()
+        release = threading.Event()
+        calls = 0
+
+        def blocking_dialog(*_args, **_kwargs):
+            nonlocal calls
+            calls += 1
+            entered.set()
+            release.wait(timeout=5)
+            return ('/tmp/first.zip',)
+
+        bridge._window = SimpleNamespace(create_file_dialog=blocking_dialog)
+        webview = SimpleNamespace(FileDialog=SimpleNamespace(SAVE='save'))
+        first_result = {}
+
+        def first():
+            with patch.object(sys, 'platform', 'darwin'), patch.object(os, 'name', 'posix'), patch.dict(sys.modules, {'webview': webview}), patch('app.desktop.downloads.issue', return_value='tok1'), patch('app.desktop.downloads.downloads_dir', return_value='/tmp'):
+                first_result['value'] = bridge.choose_save_path('first.zip')
+
+        thread = threading.Thread(target=first)
+        thread.start()
+        self.assertTrue(entered.wait(timeout=5))
+        with patch.object(sys, 'platform', 'darwin'), patch.object(os, 'name', 'posix'), patch.dict(sys.modules, {'webview': webview}):
+            second_result = bridge.choose_save_path('second.zip')
+        release.set()
+        thread.join(timeout=5)
+        self.assertEqual(second_result, {'ok': False, 'cancelled': True})
+        self.assertEqual(first_result['value'], {'ok': True, 'token': 'tok1', 'path': '/tmp/first.zip'})
+        self.assertEqual(calls, 1)
 
     def test_posix_open_uses_xdg_open(self):
         from app.shell_open import open_default

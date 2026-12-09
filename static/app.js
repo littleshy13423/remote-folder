@@ -1086,21 +1086,33 @@ function suggestedDownloadName(entries) {
   return cleaned || "download";
 }
 
+let choosingSavePath = false;
+
 async function downloadEntries(entries) {
   const sessionId = state.activeId;
-  if (!entries.length || !sessionId || ensureView(sessionId).downloading) return;
+  if (!entries.length || !sessionId || ensureView(sessionId).downloading || choosingSavePath) return;
   const bridge = window.pywebview && window.pywebview.api;
   if (!bridge || typeof bridge.choose_save_path !== "function") {
     showError(new Error("当前窗口不能弹出保存位置"));
     return;
   }
   const label = entries.length === 1 ? entries[0].name : `${entries.length} 项`;
-  const chosen = await bridge.choose_save_path(suggestedDownloadName(entries));
+  choosingSavePath = true;
+  let chosen;
+  try {
+    chosen = await bridge.choose_save_path(suggestedDownloadName(entries));
+  } catch (error) {
+    showError(error);
+    return;
+  } finally {
+    choosingSavePath = false;
+  }
   if (!chosen || chosen.cancelled) return;
   if (chosen.error) {
     showError(new Error(chosen.error));
     return;
   }
+  if (ensureView(sessionId).downloading) return;
   ensureView(sessionId).downloading = true;
   state.downloading = true;
   paintTransfer(`正在准备下载 ${label}…`, 0, sessionId);
