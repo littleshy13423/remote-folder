@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 import time
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import uvicorn
@@ -169,6 +170,86 @@ def verify_path_bar(page, remote):
         page.remove_listener('request', record_listing)
 
 
+def verify_folder_sizes(page, remote):
+    from playwright.sync_api import expect
+    from app import transfer
+
+    # Use the uploaded files and the same loopback SFTP server as the drop test.
+    requests = []
+
+    def record_size(request):
+        url = urlsplit(request.url)
+        if url.path.endswith('/size'):
+            requests.append(parse_qs(url.query)['path'][0])
+
+    def name(text):
+        return page.locator('#rows').get_by_text(text, exact=True)
+
+    def size(text):
+        row = page.locator('#rows tr').filter(has=page.get_by_text(text, exact=True))
+        return row.locator('td').nth(1)
+
+    page.on('request', record_size)
+    page.locator('#refresh').click()
+    expect(size('单 文件.txt')).to_have_text('12 B')
+    expect(size('empty root')).to_have_text('—')
+    page.wait_for_timeout(650)  # Past the former 450 ms automatic scan delay.
+    assert not requests, requests
+
+    calculate = page.locator('#menu').get_by_role('button', name='计算大小')
+    name('单 文件.txt').click(button='right')
+    expect(calculate).to_have_count(0)
+    name('empty root').click(button='right')
+    calculate.click()
+    expect(size('empty root')).to_have_text('0 B')
+    assert set(requests) == {'/target/empty root'}
+
+    requests.clear()
+    name('two').click()
+    name('资料').click(modifiers=['ControlOrMeta'])
+    name('单 文件.txt').click(modifiers=['ControlOrMeta'])
+    name('two').click(button='right')
+    calculate.click()
+    expect(size('资料')).to_have_text('256 B')
+    expect(size('two')).to_have_text('134 B')
+    expect(page.locator('#rows tr.selected')).to_have_count(3)
+    assert set(requests) == {'/target/two', '/target/资料'}
+
+    # Force a yield after each SFTP packet. Nine unfinished directories exceed
+    # the eight-reader limit if the UI cycles through them all at once.
+    sizes = {f'batch-{i}': 9 - i for i in range(9)}
+    for folder, length in sizes.items():
+        (remote / folder).mkdir()
+        (remote / folder / 'data').write_bytes(bytes(length))
+    read_packet = transfer.size_one
+
+    def yield_after_packet(sftp, state, yield_now):
+        read_packet(sftp, state, yield_now)
+        state['yielded'] = True
+        return state
+
+    requests.clear()
+    page.locator('#refresh').click()
+    expect(name('batch-0')).to_be_visible()
+    page.locator('#filter').fill('batch-')
+    header = page.locator('th[data-sort="size"]')
+    cells = page.locator('#rows tr td:nth-child(2)')
+    with patch.object(transfer, 'size_one', yield_after_packet):
+        header.click()
+        expect(cells).to_have_text([f'{n} B' for n in range(1, 10)], timeout=15000)
+    assert set(requests) == {'/target/' + folder for folder in sizes}
+    count = len(requests)
+    header.click()
+    expect(cells).to_have_text([f'{n} B' for n in range(9, 0, -1)])
+    page.locator('#filter').clear()
+    expect(size('empty root')).to_have_text('—')
+    page.locator('#refresh').click()
+    expect(size('batch-0')).to_have_text('—')
+    page.wait_for_timeout(650)
+    assert len(requests) == count, requests
+    page.remove_listener('request', record_size)
+
+
 def test_browser_drop():
     from playwright.sync_api import sync_playwright
 
@@ -223,8 +304,9 @@ def test_browser_drop():
                 assert uploaded.read_bytes() == path.read_bytes(), path
         verify_upload_queue(page, temp / 'picker', dest)
         verify_path_bar(page, remote)
+        verify_folder_sizes(page, dest)
 
 
 if __name__ == '__main__':
     test_browser_drop()
-    print('PASS: Chrome verified folder drops, upload selection, and path-bar navigation and editing.')
+    print('PASS: Chrome verified uploads, path-bar navigation and editing, and on-demand folder sizes.')

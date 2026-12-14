@@ -106,6 +106,7 @@ function rememberView() {
 }
 
 function showView(id) {
+  stopFolderSizes();
   const saved = ensureView(id);
   state.path = saved.path;
   state.parent = saved.parent;
@@ -134,8 +135,7 @@ function isLargeFile(entry) {
 }
 
 function formatSize(size, isDir, partial) {
-  if (isDir && (size === null || size === undefined)) return "…";
-  if (size === null || size === undefined) return "";
+  if (size == null) return isDir ? "—" : "";
   const units = ["B", "KB", "MB", "GB", "TB"];
   let value = size;
   let index = 0;
@@ -164,6 +164,7 @@ function visibleEntries() {
     if (left.isDir !== right.isDir) return left.isDir ? -1 : 1;
     const a = key === "name" ? left.name.toLowerCase() : left[key];
     const b = key === "name" ? right.name.toLowerCase() : right[key];
+    if (key === "size" && (a == null || b == null)) return Number(a == null) - Number(b == null);
     if (a < b) return -direction;
     if (a > b) return direction;
     return 0;
@@ -221,6 +222,8 @@ function renderSessions() {
   }
 }
 
+const folderSizeCells = new Map();
+
 function renderRows() {
   const connected = Boolean(currentSession()?.connected);
   $("welcome").hidden = connected;
@@ -229,7 +232,9 @@ function renderRows() {
   const wrap = $("list-wrap");
   const scroll = wrap.scrollTop;
   body.replaceChildren();
+  folderSizeCells.clear();
   if (!connected) {
+    stopFolderSizes();
     wrap.scrollTop = scroll;
     return;
   }
@@ -263,7 +268,8 @@ function renderRows() {
     }
     name.append(label);
     const size = document.createElement("td");
-    size.textContent = formatSize(entry.size, entry.isDir, entry.partial);
+    if (entry.isDir) folderSizeCells.set(entry, size);
+    size.textContent = sizeText(entry);
     const time = document.createElement("td");
     time.textContent = formatTime(entry.mtime);
     const owner = document.createElement("td");
@@ -573,8 +579,8 @@ async function busy(message, action) {
   }
 }
 
-let sizeToken = 0;
-let sizeAbort = null;
+let directoryToken = 0;
+let sizeScan = null;
 
 function sleep(ms, signal) {
   return new Promise((resolve, reject) => {
@@ -599,10 +605,10 @@ async function loadDirectory(path) {
   clearTimeout(crumbNavigationTimer);
   const sessionId = state.activeId;
   if (!sessionId) return;
-  const token = ++sizeToken;
-  if (sizeAbort) sizeAbort.abort();
+  const token = ++directoryToken;
+  stopFolderSizes();
   const data = await api(`/api/sessions/${sessionId}/list?path=${encodeURIComponent(path || "")}`);
-  if (token !== sizeToken) return;
+  if (token !== directoryToken) return;
   const saved = ensureView(sessionId);
   saved.path = data.path;
   saved.parent = data.parent;
@@ -617,59 +623,80 @@ async function loadDirectory(path) {
   renderCrumbs();
   syncAddress();
   renderChrome();
-  const controller = new AbortController();
-  sizeAbort = controller;
-  measureFolders(token, sessionId, controller.signal);
 }
 
-async function measureFolders(token, sessionId, signal) {
-  try {
-    await sleep(450, signal);
-  } catch {
-    return;
-  }
-  let pending = state.entries.filter((entry) => entry.isDir);
-  while (pending.length) {
-    if (token !== sizeToken || sessionId !== state.activeId || signal.aborted) return;
-    const again = [];
-    let progressed = false;
-    for (const entry of pending) {
-      if (token !== sizeToken || sessionId !== state.activeId || signal.aborted) return;
-      try {
-        const data = await api(`/api/sessions/${sessionId}/size?path=${encodeURIComponent(entry.path)}`, { signal });
-        if (token !== sizeToken || sessionId !== state.activeId || data.stale) return;
-        if (data.counted) {
-          progressed = true;
-          entry.size = data.size;
-          entry.partial = Boolean(data.partial);
-          entry.sizeFailed = false;
-          if (state.sort.key === "size") renderRows();
-          else paintFolderSize(entry);
-        }
-        if (data.partial && !data.limited && !data.stale) again.push(entry);
-      } catch (error) {
-        if (error && error.name === "AbortError") return;
-        if (token !== sizeToken || sessionId !== state.activeId) return;
-        entry.sizeFailed = true;
-        entry.partial = false;
-        paintFolderSize(entry);
-      }
-    }
-    pending = again;
-    if (!pending.length) return;
-    try {
-      await sleep(progressed ? 40 : 180, signal);
-    } catch {
-      return;
-    }
-  }
+function sizeText(entry) {
+  return sizeScan?.pending.get(entry) ?? formatSize(entry.size, entry.isDir, entry.partial);
 }
 
 function paintFolderSize(entry) {
-  const index = state.entries.indexOf(entry);
-  const row = [...$("rows").children].find((tr) => Number(tr.dataset.index) === index);
-  if (!row) return;
-  row.children[1].textContent = entry.sizeFailed ? "—" : formatSize(entry.size, true, entry.partial);
+  const cell = folderSizeCells.get(entry);
+  if (cell) cell.textContent = sizeText(entry);
+}
+
+function stopFolderSizes() {
+  if (!sizeScan) return;
+  const { controller, pending } = sizeScan;
+  sizeScan = null;
+  controller.abort();
+  for (const entry of pending.keys()) paintFolderSize(entry);
+}
+
+async function measureFolders(entries, refresh = false) {
+  if (!currentSession()?.connected || !state.path) return;
+  const sessionId = state.activeId;
+  const running = Boolean(sizeScan);
+  if (!running) sizeScan = { controller: new AbortController(), pending: new Map() };
+  const { controller, pending } = sizeScan;
+  const { signal } = controller;
+  for (const entry of entries) {
+    if (!entry.isDir || (!refresh && entry.size != null) || pending.has(entry)) continue;
+    pending.set(entry, "…");
+    paintFolderSize(entry);
+  }
+  if (running) return;
+  if (!pending.size) {
+    sizeScan = null;
+    return;
+  }
+
+  // Finish one directory before opening the next so the server keeps its scan progress.
+  let failed = 0;
+  try {
+    for (const entry of pending.keys()) {
+      try {
+        while (true) {
+          const data = await api(`/api/sessions/${sessionId}/size?path=${encodeURIComponent(entry.path)}`, { signal });
+          if (signal.aborted || data.stale) return;
+          if (!data.partial || data.limited) {
+            if (data.counted) {
+              entry.size = data.size;
+              entry.partial = Boolean(data.partial);
+            }
+            break;
+          }
+          if (data.counted) {
+            pending.set(entry, formatSize(data.size, true, true));
+            paintFolderSize(entry);
+          }
+          await sleep(data.counted ? 40 : 180, signal);
+        }
+      } catch {
+        if (signal.aborted) return;
+        failed++;
+        entry.size = null;
+        entry.partial = false;
+      }
+      pending.delete(entry);
+      paintFolderSize(entry);
+    }
+    if (failed) toast(`有 ${failed} 个文件夹未能计算大小，请重试。`);
+  } finally {
+    if (!signal.aborted) {
+      stopFolderSizes();
+      if (state.sort.key === "size") renderRows();
+    }
+  }
 }
 
 async function browse(path) {
@@ -686,6 +713,7 @@ async function browse(path) {
 }
 
 async function setElevation(sessionId, settings) {
+  stopFolderSizes();
   const result = await api(`/api/sessions/${sessionId}/sudo`, {
     method: "POST",
     headers: jsonHeaders(),
@@ -829,7 +857,6 @@ async function connectSession(id, extra = {}) {
 async function focusSession(id) {
   if (!id || id === state.activeId) return;
   rememberView();
-  if (sizeAbort) sizeAbort.abort();
   state.activeId = id;
   showView(id);
   render();
@@ -849,6 +876,7 @@ async function openSession(id, options = {}) {
   }
   rememberView();
   const previous = state.activeId;
+  stopFolderSizes();
   state.activeId = id;
   if (id !== previous) showView(id);
   renderSessions();
@@ -1531,6 +1559,13 @@ function entryMenu(entry) {
       },
     },
   );
+  const folders = selected.filter((item) => item.isDir);
+  if (folders.length) {
+    items.push({
+      label: multi ? `计算大小 (${folders.length} 个文件夹)` : "计算大小",
+      run: () => measureFolders(folders, true).catch(showError),
+    });
+  }
   if (!multi) {
     items.push({ label: "重命名", run: () => renameEntry(entry).catch(showError) });
   }
@@ -2013,6 +2048,7 @@ function bind() {
       else state.sort = { key, dir: 1 };
       renderRows();
       renderChrome();
+      if (key === "size") measureFolders(folderSizeCells.keys()).catch(showError);
     });
   });
   const wrap = $("list-wrap");

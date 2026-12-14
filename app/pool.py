@@ -453,10 +453,16 @@ class Pool:
             state = prepared["state"]
             state["owner"] = generation
             state["shared"] = shared
+            if not self._same_size_gen(session_id, generation):
+                transfer.abandon_size_state(session_id, state, generation)
+                return _stale_size(path, state), state, False
+        # Path normalization may consume the slice. Allow one read per request.
+        elif time.monotonic() >= deadline:
+            return transfer.size_commit(session_id, state), state, False
         if busy:
             transfer.size_one(sftp, state, True)
             return transfer.size_commit(session_id, state), state, False
-        if transfer.size_finished(state) or time.monotonic() >= deadline:
+        if transfer.size_finished(state):
             return transfer.size_commit(session_id, state), state, False
         transfer.size_one(sftp, state, False)
         if not self._same_size_gen(session_id, generation):

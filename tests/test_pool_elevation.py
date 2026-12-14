@@ -168,6 +168,19 @@ class PoolElevationTests(unittest.TestCase):
         self.pool.scan_size("test", "/var/log")
         self.assertEqual(self.live.client.open_sftp.call_count, 1, "size channel was opened twice")
 
+    def test_size_scan_makes_progress_when_normalize_uses_the_time_slice(self):
+        sftp = self.live.client.open_sftp.return_value
+        sftp.get_channel.return_value.closed = False
+        sftp.normalize.side_effect = lambda path: path
+        sftp.listdir_attr.return_value = []
+        # Even if path resolution consumes the entire slice, read one packet.
+        with patch("app.pool._SIZE_SLICE", 0):
+            result = self.pool.scan_size("test", "/empty")
+        sftp.listdir_attr.assert_called_once_with("/empty")
+        self.assertTrue(result["counted"])
+        self.assertFalse(result["partial"])
+        self.assertEqual(result["size"], 0)
+
     def test_su_size_scan_stays_on_shared_channel(self):
         self.pool.enable_sudo("test", "root secret", method="su")
         sftp = self.su.return_value
