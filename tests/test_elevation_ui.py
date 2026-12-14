@@ -111,7 +111,7 @@ def test_multi_select_context_delete():
         {"name": "alpha.txt", "path": "/home/user/alpha.txt", "isDir": False, "size": 10},
         {"name": "beta.txt", "path": "/home/user/beta.txt", "isDir": False, "size": 20},
         {"name": "gamma.txt", "path": "/home/user/gamma.txt", "isDir": False, "size": 30},
-        {"name": "delta.txt", "path": "/home/user/delta.txt", "isDir": False, "size": 40},
+        {"name": "omega.txt", "path": "/home/user/omega.txt", "isDir": False, "size": 40},
     ]
     deleted_batches = []
 
@@ -166,13 +166,14 @@ def test_multi_select_context_delete():
         assert deleted_batches == [["/home/user/alpha.txt", "/home/user/beta.txt", "/home/user/gamma.txt"]]
 
         # Right-clicking the remaining single row shows single-item menu and deletes it.
-        page.get_by_text("delta.txt", exact=True).click(button="right")
+        page.get_by_text("omega.txt", exact=True).click(button="right")
         expect(menu.get_by_role("button", name="删除", exact=True)).to_be_visible()
         expect(menu.get_by_role("button", name="重命名", exact=True)).to_be_visible()
         menu.get_by_role("button", name="删除", exact=True).click()
-        expect(page.locator("#modal-message")).to_contain_text("「delta.txt」")
+        expect(page.locator("#modal-message")).to_contain_text("「omega.txt」")
         page.locator("#modal-ok").click()
-        assert deleted_batches[-1] == ["/home/user/delta.txt"]
+        expect(page.locator("#rows tr[data-index]")).to_have_count(0)
+        assert deleted_batches[-1] == ["/home/user/omega.txt"]
         browser.close()
 
 

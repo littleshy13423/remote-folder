@@ -1,3 +1,11 @@
+## v0.1.10 更新
+
+- 多选文件后，右键点击已选项会保留整个选择。可以一次下载、复制路径或删除所有选中项。
+- 修复了 macOS 和 Linux 上打开“另存为”对话框时窗口卡住的问题。下载时会在目标文件夹暂存文件，完成后再替换目标文件。
+- SSH 登录失败时会提示具体原因。选错密钥文件或服务器拒绝密钥时，不再误提示输入私钥口令。
+
+## 下载与使用
+
 下载下方的程序即可使用。Windows 下载 **remote-folder.exe**，双击运行。Mac（Apple 芯片）下载 **remote-folder-macos-arm64.zip**，解压后把 `remote-folder.app` 拖进应用程序。若系统提示无法打开，在终端执行 `xattr -dr com.apple.quarantine remote-folder.app` 后再打开。Linux x64 下载 **remote-folder-linux-x64**，赋予执行权限后运行：
 
 ```bash

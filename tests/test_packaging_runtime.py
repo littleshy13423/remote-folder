@@ -69,6 +69,7 @@ class WindowsRuntimeTests(unittest.TestCase):
         with patch.object(sys, 'platform', 'linux'), patch.object(os, 'name', 'posix'), patch('app.desktop.subprocess.run', side_effect=OSError('missing')):
             self.assertEqual(bridge.double_click_time_ms(), 400)
 
+    @patch('app.desktop.downloads.downloads_dir', new=tempfile.gettempdir)
     def test_linux_save_dialog_uses_the_window(self):
         from app.desktop import DesktopBridge
 
@@ -77,11 +78,13 @@ class WindowsRuntimeTests(unittest.TestCase):
         window.create_file_dialog.return_value = ('/tmp/notes.zip',)
         bridge._window = window
         webview = SimpleNamespace(FileDialog=SimpleNamespace(SAVE='save'))
-        with patch.object(os, 'name', 'posix'), patch.dict(sys.modules, {'webview': webview}), patch('app.desktop.downloads.issue', return_value='tok'), patch('app.desktop.downloads.downloads_dir', return_value='/tmp'):
+        with patch.object(os, 'name', 'posix'), patch.dict(sys.modules, {'webview': webview}), patch('app.desktop.downloads.issue', return_value='tok'):
             chosen = bridge.choose_save_path('notes.zip')
         self.assertEqual(chosen, {'ok': True, 'token': 'tok', 'path': '/tmp/notes.zip'})
+        self.assertEqual(window.create_file_dialog.call_args.kwargs['directory'], tempfile.gettempdir())
         self.assertEqual(window.create_file_dialog.call_args.kwargs['save_filename'], 'notes.zip')
 
+    @patch('app.desktop.downloads.downloads_dir', new=tempfile.gettempdir)
     def test_posix_save_dialog_runs_directly_on_worker_thread(self):
         from app.desktop import DesktopBridge
 
@@ -100,7 +103,7 @@ class WindowsRuntimeTests(unittest.TestCase):
                 result_box = {}
 
                 def worker():
-                    with patch.object(sys, 'platform', platform_name), patch.object(os, 'name', 'posix'), patch.dict(sys.modules, {'webview': webview}), patch('app.desktop.downloads.issue', return_value='tok'), patch('app.desktop.downloads.downloads_dir', return_value='/tmp'):
+                    with patch.object(sys, 'platform', platform_name), patch.object(os, 'name', 'posix'), patch.dict(sys.modules, {'webview': webview}), patch('app.desktop.downloads.issue', return_value='tok'):
                         result_box['chosen'] = bridge.choose_save_path('report.zip')
 
                 thread = threading.Thread(target=worker)
@@ -111,6 +114,7 @@ class WindowsRuntimeTests(unittest.TestCase):
                 self.assertEqual(seen_threads, [thread])
                 self.assertIsNot(seen_threads[0], threading.main_thread())
 
+    @patch('app.desktop.downloads.downloads_dir', new=tempfile.gettempdir)
     def test_save_dialog_rejects_overlapping_calls(self):
         from app.desktop import DesktopBridge
 
@@ -131,7 +135,7 @@ class WindowsRuntimeTests(unittest.TestCase):
         first_result = {}
 
         def first():
-            with patch.object(sys, 'platform', 'darwin'), patch.object(os, 'name', 'posix'), patch.dict(sys.modules, {'webview': webview}), patch('app.desktop.downloads.issue', return_value='tok1'), patch('app.desktop.downloads.downloads_dir', return_value='/tmp'):
+            with patch.object(sys, 'platform', 'darwin'), patch.object(os, 'name', 'posix'), patch.dict(sys.modules, {'webview': webview}), patch('app.desktop.downloads.issue', return_value='tok1'):
                 first_result['value'] = bridge.choose_save_path('first.zip')
 
         thread = threading.Thread(target=first)
