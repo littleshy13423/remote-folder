@@ -316,16 +316,14 @@ def connect_session(session_id: str, body: ConnectBody):
     password = body.password or store.get_secret(session_id, "password")
     passphrase = body.passphrase or store.get_secret(session_id, "passphrase")
     try:
-        if body.password and body.remember:
-            store.set_secret(session_id, "password", body.password)
-        if body.passphrase and body.remember:
-            store.set_secret(session_id, "passphrase", body.passphrase)
         home = pool.connect(session, password, passphrase, body.trustHost)
         stats.forget(session_id)
     except AuthRequired as exc:
         raise APIError(401, str(exc), authRequired=True, secretKind=exc.kind)
     except AuthFailed as exc:
-        raise APIError(401, str(exc), authRequired=True, secretKind="password" if session.get("auth") != "key" else "passphrase")
+        if session.get("auth") == "password" and exc.retryable:
+            raise APIError(401, str(exc), authRequired=True, secretKind="password")
+        raise APIError(401, str(exc))
     except HostKeyChanged as exc:
         raise APIError(409, str(exc), hostKeyChanged=True)
     except ConnectionFailed as exc:
@@ -334,6 +332,13 @@ def connect_session(session_id: str, body: ConnectBody):
         raise APIError(400, str(exc))
     except RuntimeError as exc:
         raise APIError(400, str(exc))
+    try:
+        if body.password and body.remember:
+            store.set_secret(session_id, "password", body.password)
+        if body.passphrase and body.remember:
+            store.set_secret(session_id, "passphrase", body.passphrase)
+    except RuntimeError as exc:
+        notices.push(str(exc))
     return {"ok": True, "home": home}
 
 

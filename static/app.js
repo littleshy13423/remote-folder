@@ -796,6 +796,7 @@ async function connectSession(id, extra = {}) {
       const kind = error.payload.secretKind === "passphrase" ? "passphrase" : "password";
       const form = await openDialog({
         title: kind === "passphrase" ? "私钥口令" : "登录密码",
+        message: error.message || "",
         fields: [
           { name: kind, label: kind === "passphrase" ? "口令" : "密码", type: "password", required: true },
           { name: "remember", label: "记住，下次不用再输入", type: "checkbox", checked: true },

@@ -366,6 +366,9 @@ def main() -> None:
                     json={"password": "wrong", "remember": False},
                 )
                 expect(bad.status_code == 401, bad.text)
+                expect(bad.json().get("authRequired") is True, bad.text)
+                expect(bad.json().get("secretKind") == "password", bad.text)
+                expect("密码认证失败" in bad.json().get("error", ""), bad.text)
 
                 connected = request(
                     "POST",
@@ -726,6 +729,155 @@ def main() -> None:
                 expect((root / "marker.txt").read_bytes() == b"m", "upload on the first session stopped")
                 pool.disconnect(other_id)
                 pool.disconnect(session_id)
+
+                # Verify key authentication errors report exact causes without false passphrase prompts.
+                import paramiko
+                from cryptography.hazmat.primitives import serialization
+                from cryptography.hazmat.primitives.asymmetric import ed25519
+
+                raw_key = ed25519.Ed25519PrivateKey.generate()
+                plain_key_path = home / "id_ed25519_plain"
+                enc_key_path = home / "id_ed25519_enc"
+                pub_key_path = home / "id_ed25519_plain.pub"
+                bad_key_path = home / "not_a_key"
+                ppk_key_path = home / "legacy.ppk"
+                plain_key_path.write_bytes(
+                    raw_key.private_bytes(
+                        serialization.Encoding.PEM,
+                        serialization.PrivateFormat.OpenSSH,
+                        serialization.NoEncryption(),
+                    )
+                )
+                enc_key_path.write_bytes(
+                    raw_key.private_bytes(
+                        serialization.Encoding.PEM,
+                        serialization.PrivateFormat.OpenSSH,
+                        serialization.BestAvailableEncryption(b"key-secret"),
+                    )
+                )
+                pub_key_path.write_bytes(
+                    raw_key.public_key().public_bytes(
+                        serialization.Encoding.OpenSSH,
+                        serialization.PublicFormat.OpenSSH,
+                    )
+                )
+                bad_key_path.write_text("not an ssh key\n", encoding="utf-8")
+                ppk_key_path.write_text("PuTTY-User-Key-File-3: ssh-ed25519\n", encoding="utf-8")
+                authorized_pkey = paramiko.Ed25519Key.from_private_key_file(str(plain_key_path))
+
+                def create_key_session(name: str, port: int, username: str, key_path: Path) -> str:
+                    res = request(
+                        "POST",
+                        "/api/sessions",
+                        json={
+                            "name": name,
+                            "host": "127.0.0.1",
+                            "port": port,
+                            "username": username,
+                            "auth": "key",
+                            "keyPath": str(key_path),
+                            "rememberPassphrase": False,
+                        },
+                    )
+                    expect(res.status_code == 200, res.text)
+                    return res.json()["id"]
+
+                # 1) Public key selected instead of private key -> 400 with clear reason, no passphrase prompt.
+                pub_sid = create_key_session("pub-key", stub.port, "user", pub_key_path)
+                pub_res = request("POST", f"/api/sessions/{pub_sid}/connect", json={"remember": False})
+                expect(pub_res.status_code == 400, pub_res.text)
+                expect(not pub_res.json().get("authRequired"), pub_res.text)
+                expect("公钥" in pub_res.json().get("error", ""), pub_res.text)
+
+                # 2) Non-key file / PuTTY .ppk -> 400 with clear reason, no passphrase prompt.
+                bad_sid = create_key_session("bad-key", stub.port, "user", bad_key_path)
+                bad_res = request("POST", f"/api/sessions/{bad_sid}/connect", json={"remember": False})
+                expect(bad_res.status_code == 400, bad_res.text)
+                expect(not bad_res.json().get("authRequired"), bad_res.text)
+                expect("无法解析私钥文件" in bad_res.json().get("error", ""), bad_res.text)
+
+                ppk_sid = create_key_session("ppk-key", stub.port, "user", ppk_key_path)
+                ppk_res = request("POST", f"/api/sessions/{ppk_sid}/connect", json={"remember": False})
+                expect(ppk_res.status_code == 400, ppk_res.text)
+                expect("PuTTY" in ppk_res.json().get("error", ""), ppk_res.text)
+
+                # 3) Server only allows password auth -> 401 without passphrase prompt.
+                pwd_only_sid = create_key_session("pwd-only", stub.port, "user", plain_key_path)
+                pwd_only_res = request("POST", f"/api/sessions/{pwd_only_sid}/connect", json={"remember": False})
+                expect(pwd_only_res.status_code == 401, pwd_only_res.text)
+                expect(not pwd_only_res.json().get("authRequired"), pwd_only_res.text)
+                expect("不支持私钥认证" in pwd_only_res.json().get("error", ""), pwd_only_res.text)
+
+                # 4) Server supports publickey auth: test rejected key/user, encrypted key passphrase flow, and success.
+                key_stub = SftpStub(str(root), username="liry", password="", authorized_keys=[authorized_pkey])
+                try:
+                    # Wrong username case ("Liry" vs "liry") with unencrypted key -> 401, NO passphrase prompt.
+                    wrong_user_sid = create_key_session("wrong-user", key_stub.port, "Liry", plain_key_path)
+                    wrong_user_res = request(
+                        "POST", f"/api/sessions/{wrong_user_sid}/connect", json={"remember": False}
+                    )
+                    expect(wrong_user_res.status_code == 401, wrong_user_res.text)
+                    expect(not wrong_user_res.json().get("authRequired"), wrong_user_res.text)
+                    expect("私钥认证失败" in wrong_user_res.json().get("error", ""), wrong_user_res.text)
+
+                    # Password auth against publickey-only server -> 401 without retryable password prompt.
+                    no_pwd = request(
+                        "POST",
+                        "/api/sessions",
+                        json={
+                            "name": "key-only-pwd",
+                            "host": "127.0.0.1",
+                            "port": key_stub.port,
+                            "username": "liry",
+                            "auth": "password",
+                            "rememberPassword": False,
+                        },
+                    )
+                    expect(no_pwd.status_code == 200, no_pwd.text)
+                    no_pwd_res = request(
+                        "POST",
+                        f"/api/sessions/{no_pwd.json()['id']}/connect",
+                        json={"password": "any", "remember": False},
+                    )
+                    expect(no_pwd_res.status_code == 401, no_pwd_res.text)
+                    expect(not no_pwd_res.json().get("authRequired"), no_pwd_res.text)
+                    expect("不支持密码认证" in no_pwd_res.json().get("error", ""), no_pwd_res.text)
+
+                    # Valid unencrypted key + right username -> 200 OK.
+                    good_plain_sid = create_key_session("good-plain", key_stub.port, "liry", plain_key_path)
+                    good_plain_res = request(
+                        "POST", f"/api/sessions/{good_plain_sid}/connect", json={"remember": False}
+                    )
+                    expect(good_plain_res.status_code == 200, good_plain_res.text)
+                    pool.disconnect(good_plain_sid)
+
+                    # Encrypted key: missing passphrase -> prompt; wrong passphrase -> prompt with reason; right -> 200.
+                    enc_sid = create_key_session("good-enc", key_stub.port, "liry", enc_key_path)
+                    enc_missing = request("POST", f"/api/sessions/{enc_sid}/connect", json={"remember": False})
+                    expect(enc_missing.status_code == 401, enc_missing.text)
+                    expect(enc_missing.json().get("authRequired") is True, enc_missing.text)
+                    expect(enc_missing.json().get("secretKind") == "passphrase", enc_missing.text)
+                    expect("私钥已加密" in enc_missing.json().get("error", ""), enc_missing.text)
+
+                    enc_wrong = request(
+                        "POST",
+                        f"/api/sessions/{enc_sid}/connect",
+                        json={"passphrase": "wrong", "remember": False},
+                    )
+                    expect(enc_wrong.status_code == 401, enc_wrong.text)
+                    expect(enc_wrong.json().get("authRequired") is True, enc_wrong.text)
+                    expect(enc_wrong.json().get("secretKind") == "passphrase", enc_wrong.text)
+                    expect("口令不正确" in enc_wrong.json().get("error", ""), enc_wrong.text)
+
+                    enc_ok = request(
+                        "POST",
+                        f"/api/sessions/{enc_sid}/connect",
+                        json={"passphrase": "key-secret", "remember": False},
+                    )
+                    expect(enc_ok.status_code == 200, enc_ok.text)
+                    pool.disconnect(enc_sid)
+                finally:
+                    key_stub.close()
         finally:
             stub.close()
     print("OK")

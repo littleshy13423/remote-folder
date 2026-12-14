@@ -25,7 +25,9 @@ class AuthRequired(Exception):
 
 
 class AuthFailed(Exception):
-    pass
+    def __init__(self, message: str, *, retryable: bool = True) -> None:
+        super().__init__(message)
+        self.retryable = retryable
 
 
 class HostKeyChanged(Exception):
@@ -115,16 +117,111 @@ def _close(resource) -> None:
         pass
 
 
+_PUBLIC_KEY_PREFIXES = (
+    "ssh-rsa ",
+    "ssh-ed25519 ",
+    "ecdsa-sha2-",
+    "sk-ssh-",
+    "sk-ecdsa-",
+    "ssh-dss ",
+)
+
+
+def _load_private_key(key_path: str, passphrase: str | None) -> paramiko.PKey:
+    raw_path = Path(key_path).expanduser()
+    cert_path: Path | None = None
+    if str(raw_path).endswith("-cert.pub"):
+        cert_path = raw_path
+        actual_path = Path(str(raw_path)[: -len("-cert.pub")])
+    else:
+        actual_path = raw_path
+        candidate_cert = Path(f"{raw_path}-cert.pub")
+        if candidate_cert.is_file():
+            cert_path = candidate_cert
+
+    if not actual_path.is_file():
+        raise ValueError("找不到私钥文件")
+
+    try:
+        head = actual_path.read_bytes()[:256]
+    except OSError as exc:
+        raise ValueError(f"无法读取私钥文件：{exc}") from exc
+
+    first_line = ""
+    for line in head.decode("utf-8", errors="ignore").splitlines():
+        stripped = line.strip()
+        if stripped:
+            first_line = stripped
+            break
+
+    if not first_line:
+        raise ValueError("私钥文件为空")
+    if first_line.startswith(_PUBLIC_KEY_PREFIXES):
+        raise ValueError("所选文件是公钥，请选择对应的私钥文件")
+    if first_line.startswith("PuTTY-User-Key-File"):
+        raise ValueError("不支持 PuTTY (.ppk) 格式私钥，请先转换为 OpenSSH 格式")
+
+    key_classes = (paramiko.Ed25519Key, paramiko.RSAKey, paramiko.ECDSAKey)
+
+    def _try_load(secret: str | None) -> paramiko.PKey | None:
+        for key_class in key_classes:
+            try:
+                return key_class.from_private_key_file(str(actual_path), password=secret)
+            except paramiko.PasswordRequiredException as exc:
+                raise AuthRequired("私钥已加密，请输入私钥口令", "passphrase") from exc
+            except (paramiko.SSHException, ValueError):
+                continue
+        return None
+
+    pkey = _try_load(passphrase or None)
+    if pkey is None:
+        if passphrase:
+            try:
+                _try_load(None)
+            except AuthRequired as exc:
+                raise AuthRequired("私钥口令不正确，请重新输入", "passphrase") from exc
+        raise ValueError("无法解析私钥文件，请确认所选文件是有效的 OpenSSH 或 PEM 格式私钥")
+
+    if cert_path is not None and cert_path.is_file():
+        try:
+            pkey.load_certificate(str(cert_path))
+        except (paramiko.SSHException, OSError) as exc:
+            raise ValueError(f"无法加载 SSH 证书：{exc}") from exc
+    return pkey
+
+
+def _auth_failed(auth: str, exc: paramiko.SSHException) -> AuthFailed:
+    if isinstance(exc, paramiko.BadAuthenticationType):
+        allowed = "、".join(exc.allowed_types) if exc.allowed_types else ""
+        suffix = f"（服务器仅允许：{allowed}）" if allowed else ""
+        if auth == "key":
+            return AuthFailed(f"服务器不支持私钥认证{suffix}", retryable=False)
+        if auth == "password":
+            return AuthFailed(f"服务器不支持密码认证{suffix}", retryable=False)
+        return AuthFailed(f"服务器不支持当前认证方式{suffix}", retryable=False)
+    if auth == "key":
+        return AuthFailed(
+            "私钥认证失败：服务器拒绝了该私钥，请检查用户名、端口、私钥文件，或确认对应公钥已添加到远程主机的 ~/.ssh/authorized_keys",
+            retryable=False,
+        )
+    if auth == "agent":
+        return AuthFailed(
+            "SSH 代理 / 默认密钥认证失败，请检查用户名、端口，或确认本机 SSH 代理中已加载对应私钥",
+            retryable=False,
+        )
+    return AuthFailed("密码认证失败，请检查用户名或密码", retryable=True)
+
+
 def dial(session: dict, password: str | None, passphrase: str | None, trust_host: bool) -> tuple[paramiko.SSHClient, paramiko.SFTPClient, str]:
     auth = session.get("auth") or "password"
     if auth == "password" and not password:
         raise AuthRequired("需要密码", "password")
     key_path = session.get("keyPath") or ""
+    pkey: paramiko.PKey | None = None
     if auth == "key":
         if not key_path:
             raise ValueError("请填写私钥路径")
-        if not Path(key_path).is_file():
-            raise ValueError("找不到私钥文件")
+        pkey = _load_private_key(key_path, passphrase)
 
     client = paramiko.SSHClient()
     known_hosts = get_home() / "known_hosts"
@@ -147,9 +244,9 @@ def dial(session: dict, password: str | None, passphrase: str | None, trust_host
         if auth == "password":
             kwargs["password"] = password
         elif auth == "key":
-            kwargs["key_filename"] = key_path
-            if passphrase:
-                kwargs["passphrase"] = passphrase
+            kwargs["pkey"] = pkey
+        elif auth == "agent" and passphrase:
+            kwargs["passphrase"] = passphrase
         client.connect(**kwargs)
         transport = client.get_transport()
         if transport is not None:
@@ -173,15 +270,17 @@ def dial(session: dict, password: str | None, passphrase: str | None, trust_host
         raise HostKeyChanged("远程主机密钥和上次保存的不一致。如果这台机器重装过，可以确认后继续。") from exc
     except paramiko.PasswordRequiredException as exc:
         client.close()
-        raise AuthRequired("私钥需要口令", "passphrase") from exc
+        raise AuthRequired("私钥已加密，请输入私钥口令", "passphrase") from exc
     except paramiko.AuthenticationException as exc:
         client.close()
-        raise AuthFailed("认证失败，请检查用户名、密码或私钥") from exc
+        raise _auth_failed(auth, exc) from exc
     except (socket.timeout, TimeoutError, paramiko.SSHException, OSError) as exc:
         client.close()
         message = str(exc).lower()
         if "passphrase" in message or "encrypted" in message:
-            raise AuthRequired("私钥需要口令", "passphrase") from exc
+            raise AuthRequired("私钥已加密，请输入私钥口令", "passphrase") from exc
+        if auth == "agent" and "no authentication methods available" in message:
+            raise _auth_failed(auth, exc) from exc
         raise ConnectionFailed(f"连接失败：{exc}") from exc
     return client, sftp, home
 
@@ -214,7 +313,7 @@ class Pool:
             lock=threading.Lock(),
             login={key: session[key] for key in ("host", "port", "username", "keyPath", "auth") if key in session},
             password=password if auth == "password" else None,
-            passphrase=passphrase if auth == "key" else None,
+            passphrase=passphrase if auth in ("key", "agent") else None,
         )
         with self._guard:
             old = self._lives.pop(session["id"], None)

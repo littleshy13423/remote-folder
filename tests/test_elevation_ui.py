@@ -176,7 +176,69 @@ def test_multi_select_context_delete():
         browser.close()
 
 
+def test_connect_auth_error_feedback():
+    static = Path(__file__).resolve().parents[1] / "static"
+    sessions = [
+        {"id": "rejected", "name": "Rejected key", "host": "test.local", "username": "Liry",
+         "port": 22, "auth": "key", "connected": False, "sudo": False, "elevationMethod": None},
+        {"id": "encrypted", "name": "Encrypted key", "host": "test.local", "username": "liry",
+         "port": 9050, "auth": "key", "connected": False, "sudo": False, "elevationMethod": None},
+    ]
+
+    def respond(route):
+        url = urlsplit(route.request.url)
+        if url.path == "/":
+            route.fulfill(path=static / "index.html", content_type="text/html")
+        elif url.path.startswith("/static/"):
+            route.fulfill(path=static / Path(url.path).name)
+        elif url.path == "/api/sessions":
+            route.fulfill(json=sessions)
+        elif url.path == "/api/sessions/rejected/connect":
+            route.fulfill(
+                status=401,
+                json={"error": "私钥认证失败：服务器拒绝了该私钥，请检查用户名、端口、私钥文件"},
+            )
+        elif url.path == "/api/sessions/encrypted/connect":
+            payload = route.request.post_data_json or {}
+            if payload.get("passphrase") == "good-secret":
+                sessions[1]["connected"] = True
+                route.fulfill(json={"ok": True, "home": "/home/liry"})
+            else:
+                route.fulfill(
+                    status=401,
+                    json={"error": "私钥已加密，请输入私钥口令", "authRequired": True, "secretKind": "passphrase"},
+                )
+        elif url.path.endswith("/list"):
+            route.fulfill(json={"path": "/home/liry", "parent": "/", "entries": []})
+        elif url.path.endswith("/notices"):
+            route.fulfill(json={"notices": []})
+        else:
+            route.fulfill(json={})
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(channel="chrome", headless=True)
+        page = browser.new_page()
+        page.route("http://remote-folder.test/**", respond)
+        page.goto("http://remote-folder.test/")
+
+        # Non-passphrase key rejection must show a toast directly without opening the passphrase dialog.
+        page.get_by_text("Rejected key", exact=True).click()
+        expect(page.locator("#toasts .toast").last).to_contain_text("私钥认证失败：服务器拒绝了该私钥")
+        expect(page.locator("#modal")).to_be_hidden()
+
+        # Encrypted key still opens the passphrase dialog with the server reason shown.
+        page.get_by_text("Encrypted key", exact=True).click()
+        expect(page.locator("#modal")).to_be_visible()
+        expect(page.locator("#modal-title")).to_have_text("私钥口令")
+        expect(page.locator("#modal-message")).to_contain_text("私钥已加密，请输入私钥口令")
+        page.get_by_label("口令", exact=True).fill("good-secret")
+        page.locator("#modal-ok").click()
+        expect(page.locator("#modal")).to_be_hidden()
+        browser.close()
+
+
 if __name__ == "__main__":
     test_elevation_ui()
     test_multi_select_context_delete()
-    print("PASS: sudo/su elevation and multi-select context-menu delete.")
+    test_connect_auth_error_feedback()
+    print("PASS: sudo/su elevation, multi-select delete, and connect auth feedback.")

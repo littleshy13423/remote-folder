@@ -16,15 +16,31 @@ from app.stats import STATS_COMMAND
 
 
 class Auth(paramiko.ServerInterface):
-    def __init__(self, username: str, password: str, root: str, commands: list[list[str]]) -> None:
+    def __init__(
+        self,
+        username: str,
+        password: str,
+        root: str,
+        commands: list[list[str]],
+        authorized_keys: list[paramiko.PKey] | None = None,
+    ) -> None:
         self.username = username
         self.password = password
         self.root = root
         self.commands = commands
+        self.authorized_keys = authorized_keys
         self.stats_n = 0
         # Paramiko only keeps channels in a weak map. Dropping them runs
         # Channel.__del__, which can reset the transport during a later request.
         self._channels: list = []
+
+    def get_allowed_auths(self, username):
+        methods = []
+        if self.authorized_keys is not None:
+            methods.append("publickey")
+        if self.password:
+            methods.append("password")
+        return ",".join(methods) or "password"
 
     def check_channel_request(self, kind, chanid):
         if kind == "session":
@@ -32,8 +48,15 @@ class Auth(paramiko.ServerInterface):
         return paramiko.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED
 
     def check_auth_password(self, username, password):
-        if username == self.username and password == self.password:
+        if self.password and username == self.username and password == self.password:
             return paramiko.AUTH_SUCCESSFUL
+        return paramiko.AUTH_FAILED
+
+    def check_auth_publickey(self, username, key):
+        if self.authorized_keys is not None and username == self.username:
+            key_bytes = key.asbytes()
+            if any(allowed.asbytes() == key_bytes for allowed in self.authorized_keys):
+                return paramiko.AUTH_SUCCESSFUL
         return paramiko.AUTH_FAILED
 
     def check_channel_exec_request(self, channel, command):
@@ -327,10 +350,17 @@ class StubSFTPServer(paramiko.SFTPServerInterface):
 
 
 class SftpStub:
-    def __init__(self, root: str, username: str = "user", password: str = "pass") -> None:
+    def __init__(
+        self,
+        root: str,
+        username: str = "user",
+        password: str = "pass",
+        authorized_keys: list[paramiko.PKey] | None = None,
+    ) -> None:
         self.root = root
         self.username = username
         self.password = password
+        self.authorized_keys = authorized_keys
         self.commands: list[list[str]] = []
         self.host_key = paramiko.RSAKey.generate(2048)
         self._stop = threading.Event()
@@ -373,7 +403,9 @@ class SftpStub:
         transport.set_subsystem_handler("sftp", paramiko.SFTPServer, StubSFTPServer, self.root)
         self._transports.append(transport)
         try:
-            transport.start_server(server=Auth(self.username, self.password, self.root, self.commands))
+            transport.start_server(
+                server=Auth(self.username, self.password, self.root, self.commands, self.authorized_keys)
+            )
         except Exception:
             return
         while transport.is_active() and not self._stop.is_set():
